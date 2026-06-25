@@ -1,21 +1,112 @@
 # Stretch Thu — 5-service coordinator stack (graded deliverable).
 #
-# The 5 microservices are: coordinator, classifier_svc, nlp_svc,
-# kg_svc, rag_svc. Healthcheck on every service; coordinator
-# depends_on the classifier and the three backends with
-# `condition: service_healthy` (bare depends_on lists wait only
-# for container start, not ready).
+# Services: coordinator, classifier_svc, nlp_svc, kg_svc, rag_svc.
+# Every backend has a /healthz endpoint and a Compose healthcheck;
+# the coordinator depends_on the classifier and all three backends
+# with `condition: service_healthy` so it only starts once they are
+# READY (a bare `depends_on:` list waits for container start, not
+# readiness, and the coordinator would 503 its first calls).
 #
-# Optional persistence tier: if your kg_svc and rag_svc wire to
-# real Neo4j and Weaviate backends, add them here too — the
-# resulting topology is 7 services. The graded deliverable is the
-# 5-service stack; the persistence tier is optional and reused
-# from the Integration when needed.
+# Internal service-to-service calls use each container's port 8000
+# over the `coordinator-net` bridge; host port mappings differ only
+# so you can curl each service directly from the host while debugging.
 #
-# TODO (learner): author this file.
-# - services: coordinator, classifier_svc, nlp_svc, kg_svc, rag_svc.
-# - Each service has /healthz and a healthcheck.
-# - coordinator depends on all four downstream services with
-#   condition: service_healthy.
+# Optional persistence tier (Neo4j + Weaviate) is commented out at the
+# bottom — the backends stub persistence by default, so the graded
+# 5-service stack runs without it. Uncomment to push the topology to 7.
 
-services: {}
+x-healthcheck: &py-healthcheck
+  # python:slim has no curl; probe /healthz with stdlib urllib instead.
+  test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/healthz').status==200 else 1)"]
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 5s
+
+services:
+  nlp_svc:
+    build: ./services/nlp_svc
+    container_name: nlp_svc
+    ports:
+      - "8002:8000"
+    networks: [coordinator-net]
+    healthcheck: *py-healthcheck
+
+  kg_svc:
+    build: ./services/kg_svc
+    container_name: kg_svc
+    ports:
+      - "8003:8000"
+    networks: [coordinator-net]
+    healthcheck: *py-healthcheck
+
+  rag_svc:
+    build: ./services/rag_svc
+    container_name: rag_svc
+    ports:
+      - "8004:8000"
+    networks: [coordinator-net]
+    healthcheck: *py-healthcheck
+
+  classifier_svc:
+    build: ./services/classifier_svc
+    container_name: classifier_svc
+    ports:
+      - "8001:8000"
+    networks: [coordinator-net]
+    healthcheck: *py-healthcheck
+
+  coordinator:
+    build: ./coordinator
+    container_name: coordinator
+    ports:
+      - "8000:8000"
+    environment:
+      CLASSIFIER_URL: "http://classifier_svc:8000"
+      NLP_URL: "http://nlp_svc:8000"
+      KG_URL: "http://kg_svc:8000"
+      RAG_URL: "http://rag_svc:8000"
+      LOG_LEVEL: "INFO"
+    networks: [coordinator-net]
+    healthcheck: *py-healthcheck
+    # The coordinator must not start until the classifier AND all three
+    # backends report healthy — not merely started.
+    depends_on:
+      classifier_svc:
+        condition: service_healthy
+      nlp_svc:
+        condition: service_healthy
+      kg_svc:
+        condition: service_healthy
+      rag_svc:
+        condition: service_healthy
+
+networks:
+  coordinator-net:
+    driver: bridge
+
+# --- Optional persistence tier (uncomment for the 7-service topology) ---
+# Wire kg_svc -> NEO4J_URI and rag_svc -> WEAVIATE_URL via `environment:`
+# and add `depends_on` with condition: service_healthy on these.
+#
+#   neo4j:
+#     image: neo4j:5
+#     environment:
+#       NEO4J_AUTH: "neo4j/password"
+#     ports: ["7474:7474", "7687:7687"]
+#     networks: [coordinator-net]
+#     healthcheck:
+#       test: ["CMD", "wget", "-qO-", "http://localhost:7474"]
+#       interval: 10s
+#       timeout: 5s
+#       retries: 10
+#
+#   weaviate:
+#     image: semitechnologies/weaviate:1.25.0
+#     ports: ["8080:8080"]
+#     networks: [coordinator-net]
+#     healthcheck:
+#       test: ["CMD", "wget", "-qO-", "http://localhost:8080/v1/.well-known/ready"]
+#       interval: 10s
+#       timeout: 5s
+#       retries: 10
